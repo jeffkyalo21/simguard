@@ -216,6 +216,71 @@ On the carrier server (Session Manager), then in SimGuard as a SecurityOfficer:
 5. Outage: stop the mock ([carrier-server.md](carrier-server.md#stopping-it-for-an-outage-demo)); Sync now shows the failure; start it again; Sync now recovers.
 6. After the demo, only to replay the same days: `sudo deploy/carrier/scripts/reset-pointer.sh` (SimGuard keeps the imported days; re-imported rows are upserted, never doubled).
 
+### Demo days
+
+Four extra days after the demo data (2025-04-01 to 2025-04-04) for the 700 SIMs
+the carrier serves. Ten SIMs misuse on all four days (3 sharing, 3 reselling,
+2 ghost, 2 inactive billing), so their alerts show in the demo. Days 1 to 3 go
+in by CSV import, day 4 comes through the feed.
+
+From `ml-service/` (the output folder is git-ignored):
+
+```powershell
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2026 --misuse-sims 10 --out ../deploy/data-pack-demo-days/rehearsal-2026
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2027 --misuse-sims 10 --out ../deploy/data-pack-demo-days/defense-2027
+```
+
+| File | Use |
+| ---- | --- |
+| `demo_new_days_1_3.csv` | days 1 to 3, Imports, type usage |
+| `demo_new_days_1_4_mock.csv` | all four days, appended to the mock's `usage.csv` |
+| `demo_misuse_sims.csv` | the ten SIMs (ICCID, carrier, tier) and their misuse type |
+
+Seed 2026 is the rehearsal set and seed 2027 the defense set. Both use the same
+dates, so load only one set into a database; the other stays unloaded. With
+`MOCK_DATE_SHIFT_DAYS` other than 0, pass the same number as `--shift-days`
+(the CSV gets the served dates, the mock file keeps the data dates). History
+already in SimGuard ends on the unshifted 2025-03-31, so shifted days are not
+scorable (see Date shift above).
+
+**Load them into the mock.** On the carrier server, then restart the mock (it
+reads the files at start; the pointer file is kept):
+
+```bash
+sudo deploy/carrier/scripts/build-mock-data.sh --replace --extra-usage=/path/demo_new_days_1_4_mock.csv
+```
+
+The script refuses the file unless it has the header of `usage.csv`, only known
+ICCIDs, no repeated (ICCID, date), a row for every SIM on every day, and dates
+that follow the last day with no gap. The new days are days 91 to 94.
+
+**Hold the pointer before day 4.** The nightly release walks into the new days
+one per night. To keep day 94 (2025-04-04) hidden until the demo, run
+`sudo deploy/carrier/scripts/reset-pointer.sh 93` and either set
+`MOCK_SCHEDULER_ENABLED=false` in `mock.env` (recreate the mock) or run the
+reset again after 01:00 on the morning of the demo. Days 91 to 93 are served
+while held; SimGuard does not need them from the feed because the CSV has them.
+
+**Demo order.**
+
+1. Imports: preview, then commit `demo_new_days_1_3.csv` as usage. Scoring starts by
+   itself and the alerts of the ten SIMs appear within minutes.
+2. `sudo deploy/carrier/scripts/release-next-day.sh` releases day 94 (pointer 94).
+3. Settings, Carriers, Usage feed, Sync now, for each carrier.
+
+Expected at step 3: days 1 to 3 are read again and counted `unchanged` (nothing
+inserted or updated), day 4 is `inserted`, the scoring run covers 2025-04-04
+only, no alert is added and the ten stay open. The sync resumes after the
+carrier's last synced date, so a cursor far behind re-reads older days too
+(31 days per run at most).
+
+Checked on a throwaway database with the rehearsal set, the API, the ML service
+and the mock (Safaricom, Airtel, Telkom): imports, then the sync gave `inserted`
+234, 233, 233, `unchanged` 702, 699, 699, `updated` 0; the two scoring runs it
+queued scored 700 SIM-days, all dated 2025-04-04, and created no alert; the
+risk scores of days 1 to 3 were unchanged and the ten alerts kept their ids.
+The defense set was not loaded anywhere. Not run on the carrier server.
+
 ### Release time and SimGuard's schedule
 
 Checked against `CarrierFeedWorker`, `CarrierFeedSync` and `ScoringScheduler`:
