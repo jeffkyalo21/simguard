@@ -30,7 +30,16 @@ the method of notebooks/synthetic_cdr_generator.ipynb and a new seed:
                hours, towers, geo jumps, hotspot, public APN, roaming, voice and SMS
                with the generator's rates; allowances are tracked per month
 
-Misuse (--misuse-sims, step 2 of the demo task) is applied on top, on every day.
+Misuse: --misuse-sims SIMs (seeded pick among those with no misuse episode in the last 20
+days of the history; 3 sharing, 3 reselling, 2 ghost, 2 inactive billing for 10) misuse on
+every new day with the generator's own signature per type:
+
+    unauthorized_sharing   volume x 2.5, hotspot on 65% of sessions
+    data_reselling         + Uniform(500, 3000) MB on 30% of days, sessions between 20:00 and 02:00
+    ghost_usage            5 MB a day
+    inactive_billing       0 MB, billed 90% of the bundle / 18 a day
+
+--misuse-from FILE (sim_id,type) pins the SIMs, to replace one that does not flag.
 
 Files written to --out (all with the 20 columns of backend/docs/imports.md, iccid
 in place of sim_id, CRLF line ends):
@@ -245,6 +254,29 @@ def simulate_day(sim: Sim, d: date, misuse: str | None = None) -> dict:
     }
 
 
+# 3 sharing, 3 reselling, 2 ghost, 2 inactive billing for 10 SIMs; other counts repeat this order.
+MISUSE_ORDER = ["unauthorized_sharing"] * 3 + ["data_reselling"] * 3 + ["ghost_usage"] * 2 + ["inactive_billing"] * 2
+
+
+def pick_misuse(ids: list[int], episodes, history_end: date, count: int, seed: int) -> dict[int, str]:
+    """Seeded pick of SIMs with no misuse episode in the last RECENT_EPISODE_DAYS days of the history."""
+    cutoff = history_end - timedelta(days=RECENT_EPISODE_DAYS - 1)
+    clean = [s for s in ids if all(b < cutoff for _, b, _ in episodes.get(s, []))]
+    if count > len(clean):
+        sys.exit(f"Only {len(clean)} SIMs are free of recent misuse; --misuse-sims {count} is too many.")
+    chosen = np.random.default_rng([seed, 99_999]).choice(clean, size=count, replace=False)
+    return {int(s): MISUSE_ORDER[i % len(MISUSE_ORDER)] for i, s in enumerate(chosen)}
+
+
+def read_plan(path: Path, ids: list[int]) -> dict[int, str]:
+    with path.open(newline="", encoding="utf-8") as f:
+        plan = {int(r["sim_id"]): r["type"] for r in csv.DictReader(f)}
+    bad = [s for s in plan if s not in ids] + [t for t in plan.values() if t not in Q_EPISODE_LEN]
+    if bad:
+        sys.exit(f"{path} has SIMs outside the served set or unknown types: {bad}")
+    return plan
+
+
 def load_mapping(sim_ids: list[int], tiers: dict[int, str]) -> dict[int, dict[str, str]]:
     mapping = base.load_mapping(MAPPING, tiers)  # the saved sim_mapping.csv when it exists, else derived
     return {s: mapping[s] for s in sim_ids}
@@ -276,7 +308,10 @@ def main() -> None:
     first_date = min(date.fromisoformat(r["date"]) for r in rows_all)
     episodes = read_episodes(first_date)
 
-    plan = {}  # sim_id -> misuse type, step 2
+    if args.misuse_from:
+        plan = read_plan(args.misuse_from, ids)
+    else:
+        plan = pick_misuse(ids, episodes, last, args.misuse_sims, args.seed) if args.misuse_sims else {}
     sims = {s: Sim(s, tiers[s], history[s], episodes.get(s, []), args.seed) for s in ids}
     out_rows: list[tuple[int, date, dict]] = []
     for s in ids:
@@ -295,9 +330,12 @@ def main() -> None:
                            (line(s, d, v, shift) for s, d, v in out_rows if d in csv_days))
     n_mock = base.write_csv(args.out / f"demo_new_days_1_{args.days}_mock.csv", header,
                             (line(s, d, v, timedelta(0)) for s, d, v in out_rows))
+    n_plan = base.write_csv(args.out / "demo_misuse_sims.csv", ["sim_id", "iccid", "carrier", "tier", "type"],
+                            ([s, mapping[s]["iccid"], mapping[s]["carrier"], tiers[s], plan[s]] for s in sorted(plan)))
     print(f"SIMs {ids[0]} to {ids[-1]} ({len(ids)}), seed {args.seed}, history ends {last}")
     print(f"data dates {days[0]} to {days[-1]}; CSV dates {days[0] + shift} to {days[-2] + shift} (shift {args.shift_days})")
     print(f"demo_new_days_1_{args.days - 1}.csv {n_csv} rows; demo_new_days_1_{args.days}_mock.csv {n_mock} rows -> {args.out}")
+    print(f"demo_misuse_sims.csv {n_plan} SIMs: " + ", ".join(f"{t} {sum(v == t for v in plan.values())}" for t in Q_EPISODE_LEN))
 
 
 if __name__ == "__main__":
