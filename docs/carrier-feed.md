@@ -270,22 +270,37 @@ while held; SimGuard does not need them from the feed because the CSV has them.
 **Demo order.**
 
 1. Imports: preview, then commit `demo_new_days_1_3.csv` as usage. Scoring starts by
-   itself and the alerts of the ten SIMs appear within minutes.
+   itself and the alerts of the seven SIMs that misuse from day 1 appear within minutes.
 2. `sudo deploy/carrier/scripts/release-next-day.sh` releases day 94 (pointer 94).
 3. Settings, Carriers, Usage feed, Sync now, for each carrier.
 
 Expected at step 3: days 1 to 3 are read again and counted `unchanged` (nothing
 inserted or updated), day 4 is `inserted`, the scoring run covers 2025-04-04
-only, no alert is added and the ten stay open. The sync resumes after the
-carrier's last synced date, so a cursor far behind re-reads older days too
-(31 days per run at most).
+only and three new alerts appear, the SIMs that start on day 2 (`detected_on`
+2025-04-04). The alerts from the import keep their ids; only their
+`last_detected_on` moves to 2025-04-04. The sync resumes after the carrier's last
+synced date, so a cursor far behind re-reads older days too (31 days per run at
+most).
+
+**What `detected_on` shows.** It is the day the alert rule first held, not the
+first bad day. The rule needs at least 3 of the last 5 scored days flagged or
+escalated, today included, and one of them flagged. Escalated normal days count,
+so a SIM with two escalated days just before 2025-04-01 and a flagged day 1
+already satisfies it on 2025-04-01. In the rehearsal set that is the case for all
+seven SIMs that start on day 1 (and for one normal SIM), so the alerts of the
+import show 2025-04-01 and those of the sync show 2025-04-04. Nothing in the
+feed or the import changes this date later.
 
 Checked on a throwaway database with the rehearsal set, the API, the ML service
-and the mock (Safaricom, Airtel, Telkom): imports, then the sync gave `inserted`
-234, 233, 233, `unchanged` 702, 699, 699, `updated` 0; the two scoring runs it
-queued scored 700 SIM-days, all dated 2025-04-04, and created no alert; the
-risk scores of days 1 to 3 were unchanged and the ten alerts kept their ids.
-The defense set was not loaded anywhere. Not run on the carrier server.
+(Postgres reader) and the mock (Safaricom, Airtel, Telkom), after importing the
+700 SIM history (107 alerts): the import of days 1 to 3 inserted 2100 rows and
+scored 2025-04-01 to 2025-04-03 (8 alerts created: the seven SIMs and one normal
+SIM, alert ids 108 to 115, 39 updated). After releasing day 94 the sync (start
+date 2025-04-01) gave `inserted` 234, 233, 233, `unchanged` 702, 699, 699,
+`updated` 0; the two scoring runs it queued scored 2025-04-04 only, created 3
+alerts (ids 116 to 118, `detected_on` 2025-04-04) and updated 14, ids 1 to 115
+unchanged. The defense set was not loaded anywhere. Not run on the carrier
+server.
 
 ### Release time and SimGuard's schedule
 
