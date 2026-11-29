@@ -31,22 +31,24 @@ the method of notebooks/synthetic_cdr_generator.ipynb and a new seed:
                with the generator's rates; allowances are tracked per month
 
 Misuse: --misuse-sims SIMs (seeded pick among those with no misuse episode in the last 20
-days of the history; 3 sharing, 3 reselling, 2 ghost, 2 inactive billing for 10) misuse on
-every new day with the generator's own signature per type:
+days of the history; 3 sharing, 3 reselling, 2 ghost, 2 inactive billing for 10) misuse from
+their start day (1 unless pinned) to the last new day, with the generator's own signature per type:
 
     unauthorized_sharing   volume x 2.5, hotspot on 65% of sessions
     data_reselling         + Uniform(500, 3000) MB on 30% of days, sessions between 20:00 and 02:00
     ghost_usage            5 MB a day
     inactive_billing       0 MB, billed 90% of the bundle / 18 a day
 
---misuse-from FILE (sim_id,type) pins the SIMs, to replace one that does not flag.
+--misuse-from FILE (sim_id,type[,start_day]) pins the SIMs and their start day, to replace one that
+does not flag or to start a SIM on day 2 so that its alert appears only after the last day.
+The pins of the demo sets are in scripts/demo_days_pins/.
 
 Files written to --out (all with the 20 columns of backend/docs/imports.md, iccid
 in place of sim_id, CRLF line ends):
 
     demo_new_days_1_{N-1}.csv        days 1 to N-1, dates shifted: the CSV import
     demo_new_days_1_{N}_mock.csv     all N days, data dates: appended to the mock's usage.csv
-    demo_misuse_sims.csv             the chosen SIMs and their misuse type
+    demo_misuse_sims.csv             the chosen SIMs, their misuse type and start day
 """
 
 from __future__ import annotations
@@ -258,20 +260,20 @@ def simulate_day(sim: Sim, d: date, misuse: str | None = None) -> dict:
 MISUSE_ORDER = ["unauthorized_sharing"] * 3 + ["data_reselling"] * 3 + ["ghost_usage"] * 2 + ["inactive_billing"] * 2
 
 
-def pick_misuse(ids: list[int], episodes, history_end: date, count: int, seed: int) -> dict[int, str]:
+def pick_misuse(ids: list[int], episodes, history_end: date, count: int, seed: int) -> dict[int, tuple[str, int]]:
     """Seeded pick of SIMs with no misuse episode in the last RECENT_EPISODE_DAYS days of the history."""
     cutoff = history_end - timedelta(days=RECENT_EPISODE_DAYS - 1)
     clean = [s for s in ids if all(b < cutoff for _, b, _ in episodes.get(s, []))]
     if count > len(clean):
         sys.exit(f"Only {len(clean)} SIMs are free of recent misuse; --misuse-sims {count} is too many.")
     chosen = np.random.default_rng([seed, 99_999]).choice(clean, size=count, replace=False)
-    return {int(s): MISUSE_ORDER[i % len(MISUSE_ORDER)] for i, s in enumerate(chosen)}
+    return {int(s): (MISUSE_ORDER[i % len(MISUSE_ORDER)], 1) for i, s in enumerate(chosen)}
 
 
-def read_plan(path: Path, ids: list[int]) -> dict[int, str]:
+def read_plan(path: Path, ids: list[int]) -> dict[int, tuple[str, int]]:
     with path.open(newline="", encoding="utf-8") as f:
-        plan = {int(r["sim_id"]): r["type"] for r in csv.DictReader(f)}
-    bad = [s for s in plan if s not in ids] + [t for t in plan.values() if t not in Q_EPISODE_LEN]
+        plan = {int(r["sim_id"]): (r["type"], int(r.get("start_day") or 1)) for r in csv.DictReader(f)}
+    bad = [s for s in plan if s not in ids] + [t for t, _ in plan.values() if t not in Q_EPISODE_LEN]
     if bad:
         sys.exit(f"{path} has SIMs outside the served set or unknown types: {bad}")
     return plan
@@ -291,7 +293,7 @@ def main() -> None:
     ap.add_argument("--shift-days", type=int, default=int(os.environ.get("MOCK_DATE_SHIFT_DAYS") or 0))
     ap.add_argument("--sim-offset", type=int, default=0)
     ap.add_argument("--sim-count", type=int, default=700)
-    ap.add_argument("--misuse-from", type=Path, default=None, help="CSV with sim_id,type to use instead of a seeded pick")
+    ap.add_argument("--misuse-from", type=Path, default=None, help="CSV with sim_id,type[,start_day] to use instead of a seeded pick")
     args = ap.parse_args()
     if args.days < 2:
         sys.exit("--days must be at least 2 (days 1 to N-1 go to the CSV, day N to the feed).")
@@ -315,8 +317,9 @@ def main() -> None:
     sims = {s: Sim(s, tiers[s], history[s], episodes.get(s, []), args.seed) for s in ids}
     out_rows: list[tuple[int, date, dict]] = []
     for s in ids:
-        for d in days:
-            out_rows.append((s, d, simulate_day(sims[s], d, plan.get(s))))
+        kind, start = plan.get(s, (None, 1))
+        for n, d in enumerate(days, 1):
+            out_rows.append((s, d, simulate_day(sims[s], d, kind if n >= start else None)))
 
     args.out.mkdir(parents=True, exist_ok=True)
     header = ["iccid", "date", *base.USAGE_FIELDS]
@@ -330,12 +333,12 @@ def main() -> None:
                            (line(s, d, v, shift) for s, d, v in out_rows if d in csv_days))
     n_mock = base.write_csv(args.out / f"demo_new_days_1_{args.days}_mock.csv", header,
                             (line(s, d, v, timedelta(0)) for s, d, v in out_rows))
-    n_plan = base.write_csv(args.out / "demo_misuse_sims.csv", ["sim_id", "iccid", "carrier", "tier", "type"],
-                            ([s, mapping[s]["iccid"], mapping[s]["carrier"], tiers[s], plan[s]] for s in sorted(plan)))
+    n_plan = base.write_csv(args.out / "demo_misuse_sims.csv", ["sim_id", "iccid", "carrier", "tier", "type", "start_day"],
+                            ([s, mapping[s]["iccid"], mapping[s]["carrier"], tiers[s], *plan[s]] for s in sorted(plan)))
     print(f"SIMs {ids[0]} to {ids[-1]} ({len(ids)}), seed {args.seed}, history ends {last}")
     print(f"data dates {days[0]} to {days[-1]}; CSV dates {days[0] + shift} to {days[-2] + shift} (shift {args.shift_days})")
     print(f"demo_new_days_1_{args.days - 1}.csv {n_csv} rows; demo_new_days_1_{args.days}_mock.csv {n_mock} rows -> {args.out}")
-    print(f"demo_misuse_sims.csv {n_plan} SIMs: " + ", ".join(f"{t} {sum(v == t for v in plan.values())}" for t in Q_EPISODE_LEN))
+    print(f"demo_misuse_sims.csv {n_plan} SIMs: " + ", ".join(f"{t} {sum(v[0] == t for v in plan.values())}" for t in Q_EPISODE_LEN))
 
 
 if __name__ == "__main__":

@@ -219,22 +219,28 @@ On the carrier server (Session Manager), then in SimGuard as a SecurityOfficer:
 ### Demo days
 
 Four extra days after the demo data (2025-04-01 to 2025-04-04) for the 700 SIMs
-the carrier serves. Ten SIMs misuse on all four days (3 sharing, 3 reselling,
-2 ghost, 2 inactive billing), so their alerts show in the demo. Days 1 to 3 go
-in by CSV import, day 4 comes through the feed.
+the carrier serves. Ten SIMs misuse (3 sharing, 3 reselling, 2 ghost, 2 inactive
+billing), so their alerts show in the demo: seven from day 1 and three from day 2.
+Days 1 to 3 go in by CSV import, day 4 comes through the feed. The alert rule
+needs 3 flagged or escalated days out of the last 5, so the seven alert after the
+import and the three, which are bad on days 2, 3 and 4 only, get their alert when
+day 4 is synced. Those three have no flagged or escalated day in the last two
+history days nor on day 1.
 
-From `ml-service/` (the output folder is git-ignored):
+From `ml-service/` (the output folder is git-ignored). The ten SIMs, their types
+and start days are pinned in `scripts/demo_days_pins/`, so the sets are the same
+on every run:
 
 ```powershell
-venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2026 --misuse-sims 10 --out ../deploy/data-pack-demo-days/rehearsal-2026
-venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2027 --misuse-sims 10 --out ../deploy/data-pack-demo-days/defense-2027
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2026 --misuse-from scripts/demo_days_pins/rehearsal-2026.csv --out ../deploy/data-pack-demo-days/rehearsal-2026
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2027 --misuse-from scripts/demo_days_pins/defense-2027.csv --out ../deploy/data-pack-demo-days/defense-2027
 ```
 
 | File | Use |
 | ---- | --- |
 | `demo_new_days_1_3.csv` | days 1 to 3, Imports, type usage |
 | `demo_new_days_1_4_mock.csv` | all four days, appended to the mock's `usage.csv` |
-| `demo_misuse_sims.csv` | the ten SIMs (ICCID, carrier, tier) and their misuse type |
+| `demo_misuse_sims.csv` | the ten SIMs (ICCID, carrier, tier), their misuse type and start day |
 
 Seed 2026 is the rehearsal set and seed 2027 the defense set. Both use the same
 dates, so load only one set into a database; the other stays unloaded. With
