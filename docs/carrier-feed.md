@@ -410,9 +410,28 @@ select min(started_at) as demo_start from import_runs where file_name = 'demo_ne
   \echo 'No import of demo_new_days_1_3.csv found: nothing to reset.'
   \quit
 \endif
+-- tier recommendation runs from the demo on: the CSV import time, or -v tier_since=2026-11-30T09:00:00Z
+-- to also remove a run made earlier (for example one on history only, before the CSV)
+\if :{?tier_since}
+select :'tier_since'::timestamptz as tier_start \gset
+\else
+select :'demo_start'::timestamptz as tier_start \gset
+\endif
 begin;
 -- 1. alerts opened by the demo
 delete from alerts where detected_on > '2025-06-23';
+-- 1b. tier recommendations: a tier applied since then goes back (the recommendation holds the old
+--     tier), older recommendations applied or dismissed since then are open again, and the runs
+--     since then are deleted (their recommendations go with them). No foreign key points at these.
+update sims s set tier = r.current_tier
+from (select distinct on (sim_id) sim_id, current_tier from tier_recommendations
+      where status = 'applied' and applied_at >= :'tier_start' order by sim_id, id) r
+where s.id = r.sim_id and s.tier <> r.current_tier;
+update tier_recommendations set status = 'open', applied_at = null, applied_by_user_id = null,
+       dismissed_at = null, dismissed_by_user_id = null
+where status in ('applied', 'dismissed') and created_at < :'tier_start'
+  and coalesce(applied_at, dismissed_at) >= :'tier_start';
+delete from tier_recommendation_runs where started_at >= :'tier_start';
 -- 2. older alerts the demo kept alive: last_detected_on back to the last day up to 2025-06-23 on which
 --    the alert rule held (3 of the last 5 scored days not clear, one flag, the day itself not clear).
 --    Needs risk_scores up to 2025-06-23, so it runs before step 3.
@@ -440,11 +459,12 @@ update carriers set last_sync_date = '2025-06-23' where last_sync_date > '2025-0
 select setval(pg_get_serial_sequence('alerts', 'id'), (select max(id) from alerts));
 select setval(pg_get_serial_sequence('scoring_runs', 'id'), (select max(id) from scoring_runs));
 select setval(pg_get_serial_sequence('import_runs', 'id'), (select max(id) from import_runs));
--- 5. all four counts must be 0 and newest_usage 2025-06-23, then commit
+-- 5. all five counts must be 0 and newest_usage 2025-06-23, then commit
 select (select count(*) from daily_usage where date > '2025-06-23') as usage_after,
        (select count(*) from risk_scores where date > '2025-06-23') as scores_after,
        (select count(*) from alerts where detected_on > '2025-06-23' or last_detected_on > '2025-06-23') as alerts_after,
        (select count(*) from carriers where last_sync_date > '2025-06-23') as carriers_after,
+       (select count(*) from tier_recommendation_runs where started_at >= :'tier_start') as tier_runs_after,
        (select max(date) from daily_usage) as newest_usage;
 commit;
 SQL
@@ -459,11 +479,40 @@ foreign key points at these tables. `audit_logs` and `auth_events` are not delet
 happened), so their counts stay higher than before the demo. The run rows are found by the upload of
 `demo_new_days_1_3.csv`; keep that file name.
 
+Tier recommendations are part of the reset. A tier run stores a run and one open recommendation per
+SIM, and Apply changes `sims.tier`. Step 1b puts back the tier of every SIM whose recommendation was
+applied since the CSV import, opens again any older recommendation applied or dismissed since then, and
+deletes the runs started since then (their recommendations go with them). The cut is the time of the CSV
+import. A run made before the import (for example one on history only, to compare) is older and stays; to
+remove it too, add `-v tier_since=<UTC time before that run>` to the `psql_owner` command, for example
+`psql_owner -d "$DB_NAME" -v tier_since=2026-11-30T09:00:00Z < /tmp/reset-history-only.sql`. A tier
+changed by hand (`PATCH /api/sims/{id}/tier`) is not put back. Option 1 puts everything back as it was in
+the dump, tier tables and `sims.tier` included.
+
+`nextAllowedRunDate` (`GET /api/tier-recommendations/status`) is the start of the last run that did not
+fail plus the interval (90 days or more), on the server's own clock, not the data dates. After Option 2 it
+is empty when no earlier run is left, so Run now works again. If an older run is left (before the cut) it
+stays at that run's start plus 90 days and Run now answers 409 until that run is removed with
+`tier_since`. After Option 1 it is whatever the dump held: empty if no run existed when the backup was
+taken. The `?force=true` shortcut works in Development only, so before a demo check that the status shows
+no next date, or a past one.
+
 Checked on the throwaway database after a defense run and again after a rehearsal run: the md5 of
 every alert, risk score and usage row, and the row count of every data table, equal the history-only
 state, and the replay gave the same alert ids 108 to 118. Only the audit and sign-in tables and the feed
 settings and keys the test itself had added differed. Restoring the dump taken before the demo gave
 the same counts and md5 values (one extra sign-in row, made between the counts and the dump).
+
+Tier tables, checked on another throwaway database (defense set, history shifted by 84). Option 2 with the
+default cut, after a run on history only, the CSV, a second run, and one recommendation applied from each
+run plus one dismissed: the second run and its recommendation are gone, the two applied SIMs have their
+old tier again, the older recommendations applied and dismissed are open again, the history run stays,
+and `nextAllowedRunDate` stays 2027-02-28 (that run's start, 2026-11-30 on the test clock, plus 90 days)
+with Run now answering 409. With `tier_since` before that run: no runs, no recommendations,
+`nextAllowedRunDate` empty. After a clean run and one applied recommendation, the default cut leaves 0
+runs, 0 recommendations, the tier back and `nextAllowedRunDate` empty. Option 1, restoring a dump taken
+at history only after the CSV, a run and an apply: 0 runs, 0 recommendations, tier back, date empty. The
+test scripts, not `restore.sh`, did the restore.
 
 **Carrier mock reset and switching sets.** Back to the held state after a run:
 `sudo deploy/carrier/scripts/reset-pointer.sh 90` (or `93`, see above). To go from the rehearsal set
