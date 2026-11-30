@@ -329,16 +329,63 @@ CSV. Keep the new days hidden until the CSV is imported:
 
 1. Imports: preview, then commit `demo_new_days_1_3.csv` as usage. Scoring starts by
    itself and the alerts of the seven SIMs that misuse from day 1 appear within minutes.
-2. `sudo deploy/carrier/scripts/reset-pointer.sh 94` (or `release-next-day.sh` from 93) releases day 94.
-3. Settings, Carriers, Usage feed, Sync now, for each carrier.
+2. Tier recommendations, Run now (see "Tier recommendations in the demo" below). Optional.
+3. `sudo deploy/carrier/scripts/reset-pointer.sh 94` (or `release-next-day.sh` from 93) releases day 94.
+4. Settings, Carriers, Usage feed, Sync now, for each carrier.
 
-Expected at step 3: days 1 to 3 are read again and counted `unchanged` (nothing
-inserted or updated), day 4 is `inserted`, the scoring run covers 2025-04-04
+Expected at step 4: days 1 to 3 are read again and counted `unchanged` (nothing
+inserted or updated), day 4 is `inserted`, the scoring run covers 2025-06-27
 only and three new alerts appear, the SIMs that start on day 2 (`detected_on`
-2025-04-04). The alerts from the import keep their ids; only their
-`last_detected_on` moves to 2025-04-04. The sync resumes after the carrier's last
+2025-06-27). The alerts from the import keep their ids; only their
+`last_detected_on` moves to 2025-06-27. The sync resumes after the carrier's last
 synced date, so a cursor far behind re-reads older days too (31 days per run at
 most).
+
+**Tier recommendations in the demo.** Checked on a throwaway database with the defense set (history
+shifted by 84, then CSV days 1 to 3), calling the real run (`POST /api/tier-recommendations/run`) and the ML
+`/v1/recommend-tier` for the ten SIMs. Nothing was run on the live system, and the run after day 4 (the
+feed) was not tried.
+
+Before the demo: the Tier recommendations page (or `GET /api/tier-recommendations/status`) must show no last
+run, or a next allowed date that is today or past. A run refuses to start (409) for 90 days after the last
+run that did not fail, and the date counts from the server's clock, not the data dates. Do not run it on
+history only in the live demo: that run leaves an open recommendation for almost every SIM, a run skips SIMs
+that have one (132 of 700 were evaluated in the test), and it blocks the next run. A lone run is removed by
+hand, `delete from tier_recommendation_runs where id = <id>;` (its recommendations go with it; undo an
+applied tier by hand), because Option 2 above stops when it finds no CSV import.
+
+Run it after step 1, once the scoring of the CSV has finished: about 30 seconds for 700 SIMs on the test
+machine. It uses billing cycle 5 (2025-05-31 to 2025-06-29), which holds the history end and all four demo
+days. On the test data, after the CSV: 700 SIMs evaluated, 565 recommendations (564 downgrades, 1 upgrade);
+on history only: 568 (566 and 2). The ten SIMs, by their number in `demo_misuse_sims.csv` (the SIM ids in
+the database differ). Forecast is the model's total for the cycle, in GB. A tier covers the forecast when
+its bundle does: support 20 GB, professional 40, manager 60, field 100; the recommended tier is the
+cheapest that covers it.
+
+| SIM | Misuse | Tier | History only | After CSV days 1 to 3 | Why |
+| --- | --- | --- | --- | --- | --- |
+| 5 | sharing | support | no change, 4.7 GB | no change, 5.3 GB | already the cheapest tier |
+| 48 | ghost | professional | downgrade to support, 5.3 | downgrade to support, 5.5 | forecast 5.5 GB fits 20 GB |
+| 76 | inactive billing | field | downgrade to manager, 41.4 | downgrade to manager, 41.3 | 41.3 GB is over 40, fits 60 |
+| 132 | reselling | professional | no change, 21.7 | no change, 20.3 | 20.3 GB is over 20, needs 40 |
+| 282 | ghost | support | no change, 7.4 | no change, 7.0 | already the cheapest tier |
+| 380 | inactive billing | support | no change, 5.9 | no change, 6.5 | already the cheapest tier |
+| 386 | sharing | manager | downgrade to support, 16.0 | downgrade to support, 17.3 | 17.3 GB fits 20 GB |
+| 409 | sharing | field | downgrade to professional, 29.8 | downgrade to professional, 30.5 | 30.5 GB fits 40 GB |
+| 521 | reselling | manager | downgrade to support, 14.4 | downgrade to support, 15.1 | 15.1 GB fits 20 GB |
+| 547 | reselling | manager | downgrade to support, 9.6 | downgrade to support, 9.7 | 9.7 GB fits 20 GB |
+
+Six downgrades and four no change, with the same answer before and after the CSV for every one; no upgrade
+and no insufficient history (every SIM has a full cycle of usage). The misuse does not move the forecast:
+it is 1 to 3 days in a 30 day cycle, and from 2025-06-24 the run uses the day 25 checkpoint, which fits
+days 0 to 24 of the cycle, so only demo day 1 (2025-06-24) enters it (from the code comment, not checked
+after day 4). The forecasts move by 1.4 GB at most.
+
+No SIM is "held because of an active misuse flag": that result does not exist. Neither the backend run nor
+the ML service reads alerts. The kinds are upgrade, downgrade, no change and insufficient history; the last
+two create nothing. So a SIM with an open alert still gets a recommendation: after day 3, SIMs 48, 76,
+386 and 547 have an open downgrade next to their open alert. If the demo needs a held SIM, that is a new
+rule, not a setting.
 
 **What `detected_on` shows.** It is the day the alert rule first held, not the
 first bad day. The rule needs at least 3 of the last 5 scored days flagged or
