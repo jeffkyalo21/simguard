@@ -360,6 +360,128 @@ alerts (ids 116 to 118, `detected_on` 2025-04-04) and updated 14, ids 1 to 115
 unchanged. The defense set was not loaded anywhere. Not run on the carrier
 server.
 
+**Reset after a demo run (back to history only).** After days 1 to 4 are in (CSV, then feed), SimGuard
+can go back to "data up to 2025-06-23" to run the demo again. Nothing here was run on the live
+system. Both options were run on a throwaway database; the backup and restore used the same
+`pg_dump -Fc` and `pg_restore --no-owner --clean --if-exists --exit-on-error` commands as
+`backup.sh` and `restore.sh`, but through plain Postgres, not through those scripts or the live
+compose stack.
+
+Which is safer. Option 1 (backup, restore) is safer for getting exactly the old state: it needs no
+knowledge of which tables the demo touches, and `test-restore.sh` can prove the dump restores before the
+demo. Its costs: it overwrites everything done in SimGuard since the dump (sign-ins, audit rows, any
+other edit), the app is down while it runs, and if `pg_restore` stops half way the database is left
+half rebuilt and you restore again. Option 2 (delete the rows) keeps everything else and is one
+transaction (an error changes nothing), but it is only as complete as its list of tables and it rebuilds
+`last_detected_on` by rule, so use it when Option 1 is not possible. Take a backup before either one.
+
+Option 1, backup before, restore after (SimGuard server, from `/opt/simguard/deploy`; with several
+organisations set `SIMGUARD_ORG=<slug>` first):
+
+```bash
+# Before the demo, while SimGuard is history only
+scripts/backup.sh                               # prints "Backup written: <db>_<stamp>.dump"
+scripts/test-restore.sh                         # proves the newest dump restores (throwaway db, dropped after)
+source scripts/lib.sh
+# a copy the daily rotation (newest 7 of <db>_*.dump) cannot delete:
+dc exec -T postgres cp /backups/<that dump> /backups/history_only_2025-06-23.dump
+
+# After the demo run: stop the app, restore over the live database, start it again
+dc stop backend frontend ml
+scripts/restore.sh history_only_2025-06-23.dump "$DB_NAME" --replace
+dc up -d                                        # also re-applies the ML role grants (dbgrants)
+```
+
+The dump holds the accounts and the carrier feed settings, so both come back as they were (including
+the feed's last synced date). It does not hold the Data Protection keys (volume `dpkeys`), which stay.
+The ML role's grants after a restore (`dbgrants` on `up`) were not run.
+
+Option 2, delete only what the demo added (same place; the app stopped so no sync or scoring runs):
+
+```bash
+cd /opt/simguard/deploy && source scripts/lib.sh
+scripts/backup.sh
+dc stop backend frontend ml
+cat > /tmp/reset-history-only.sql <<'SQL'
+\set ON_ERROR_STOP on
+select min(started_at) as demo_start from import_runs where file_name = 'demo_new_days_1_3.csv' \gset
+\if :{?demo_start}
+\else
+  \echo 'No import of demo_new_days_1_3.csv found: nothing to reset.'
+  \quit
+\endif
+begin;
+-- 1. alerts opened by the demo
+delete from alerts where detected_on > '2025-06-23';
+-- 2. older alerts the demo kept alive: last_detected_on back to the last day up to 2025-06-23 on which
+--    the alert rule held (3 of the last 5 scored days not clear, one flag, the day itself not clear).
+--    Needs risk_scores up to 2025-06-23, so it runs before step 3.
+update alerts a set last_detected_on = r.d
+from (
+  select sim_id, max(date) as d from (
+    select sim_id, date, bucket,
+           count(*) filter (where bucket <> 'clear') over w as nc,
+           count(*) filter (where bucket = 'flag') over w as fl
+    from risk_scores where date <= '2025-06-23'
+    window w as (partition by sim_id order by date rows between 4 preceding and current row)
+  ) x
+  where bucket <> 'clear' and nc >= 3 and fl >= 1
+  group by sim_id
+) r
+where a.sim_id = r.sim_id and a.detected_on <= '2025-06-23' and a.last_detected_on > '2025-06-23';
+-- 3. scores, then usage, after 2025-06-23
+delete from risk_scores where date > '2025-06-23';
+delete from daily_usage where date > '2025-06-23';
+-- 4. the runs the demo made, and the feed's last synced date
+delete from scoring_runs where requested_at >= :'demo_start';
+delete from import_runs where started_at >= :'demo_start';
+update carriers set last_sync_date = '2025-06-23' where last_sync_date > '2025-06-23';
+-- 4b. next ids start again where the history ends, so a replay shows the same alert ids
+select setval(pg_get_serial_sequence('alerts', 'id'), (select max(id) from alerts));
+select setval(pg_get_serial_sequence('scoring_runs', 'id'), (select max(id) from scoring_runs));
+select setval(pg_get_serial_sequence('import_runs', 'id'), (select max(id) from import_runs));
+-- 5. all four counts must be 0 and newest_usage 2025-06-23, then commit
+select (select count(*) from daily_usage where date > '2025-06-23') as usage_after,
+       (select count(*) from risk_scores where date > '2025-06-23') as scores_after,
+       (select count(*) from alerts where detected_on > '2025-06-23' or last_detected_on > '2025-06-23') as alerts_after,
+       (select count(*) from carriers where last_sync_date > '2025-06-23') as carriers_after,
+       (select max(date) from daily_usage) as newest_usage;
+commit;
+SQL
+psql_owner -d "$DB_NAME" < /tmp/reset-history-only.sql
+rm /tmp/reset-history-only.sql
+dc start backend frontend ml
+```
+
+Order and why: alerts first (nothing points at them), the `last_detected_on` repair before the
+scores are deleted (it reads them), then scores and usage, then the runs, then the feed cursor. No
+foreign key points at these tables. `audit_logs` and `auth_events` are not deleted (they record what
+happened), so their counts stay higher than before the demo. The run rows are found by the upload of
+`demo_new_days_1_3.csv`; keep that file name.
+
+Checked on the throwaway database after a defense run and again after a rehearsal run: the md5 of
+every alert, risk score and usage row, and the row count of every data table, equal the history-only
+state, and the replay gave the same alert ids 108 to 118. Only the audit and sign-in tables and the feed
+settings and keys the test itself had added differed. Restoring the dump taken before the demo gave
+the same counts and md5 values (one extra sign-in row, made between the counts and the dump).
+
+**Carrier mock reset and switching sets.** Back to the held state after a run:
+`sudo deploy/carrier/scripts/reset-pointer.sh 90` (or `93`, see above). To go from the rehearsal set
+to the defense set (or back), rebuild the mock data from the other set's file and restart the mock
+(the pointer file is kept), then reset the pointer and reset SimGuard as above; the CSV to import is the
+other set's `demo_new_days_1_3.csv`:
+
+```bash
+cd /opt/simguard-carrier
+sudo deploy/carrier/scripts/build-mock-data.sh --replace --extra-usage=/tmp/demo_new_days_1_4_mock.csv
+sudo docker compose -p simguard-carrier -f deploy/carrier/docker-compose.yml restart mock
+sudo deploy/carrier/scripts/reset-pointer.sh 90
+sudo deploy/carrier/scripts/status.sh      # dateShiftDays 84, schedulerEnabled false, releasedThroughDate 2025-06-23
+```
+
+`--replace` rebuilds `usage.csv` from the history, so the old set is gone. The two sets use the same
+dates: load one at a time, and keep the defense set out of any database until the defense.
+
 ### Release time and SimGuard's schedule
 
 Checked against `CarrierFeedWorker`, `CarrierFeedSync` and `ScoringScheduler`:
