@@ -482,6 +482,44 @@ sudo deploy/carrier/scripts/status.sh      # dateShiftDays 84, schedulerEnabled 
 `--replace` rebuilds `usage.csv` from the history, so the old set is gone. The two sets use the same
 dates: load one at a time, and keep the defense set out of any database until the defense.
 
+**Get the demo days onto the carrier server** (needed for `build-mock-data.sh --extra-usage`):
+
+- From the repository: `deploy/carrier/scripts/build-mock-data.sh` (the `--extra-usage` option) and
+  `deploy/carrier/scripts/append-usage.py` (new), both from commit `e6ff202`. Nothing else on the
+  server changes (`prepare-data.py` and `lib.sh` are as on main).
+- Not in the repository: the data file (`deploy/data-pack-demo-days/` is git-ignored).
+- The deploy workflow only builds `main` (`git fetch origin main`, and the job runs on `main` only), so
+  commits on a feature branch reach the server by merging to `main`, or by hand (last step below).
+  `feat/delete-sim` is `main` plus six demo commits (compared with the local `origin/main`; run
+  `git fetch` first), so a merge brings nothing else. A merge also triggers `deploy-simguard`, because
+  `backend/` (a test file) and `ml-service/` (the demo script) change: it waits for approval in the
+  `production` environment, and the code that runs does not change.
+
+Cleanest way:
+
+1. Push the branch, open a pull request to `main`, check that it lists only the demo files (seven),
+   and merge it.
+2. In Actions, approve or reject the `deploy-simguard` run (no functional change) and watch
+   `deploy-carrier` go green. On the server: `git -C /opt/simguard-carrier log -1 --oneline` and
+   `grep -c extra-usage /opt/simguard-carrier/deploy/carrier/scripts/build-mock-data.sh` (not 0).
+3. Switch the nightly release off (see "Hold the pointer").
+4. Put the data file on the server through Session Manager. On the laptop, in Git Bash:
+   `gzip -9c deploy/data-pack-demo-days/rehearsal-2026/demo_new_days_1_4_mock.csv | base64 -w0 | split -b 30000 -d - part_`
+   and `sha256sum` of the CSV. On the server, for each part in order:
+   `cat >> /tmp/demo.b64 <<'EOF'`, paste the part, `EOF`. Then
+   `base64 -d /tmp/demo.b64 | gunzip > /tmp/demo_new_days_1_4_mock.csv` and compare its `sha256sum`.
+   The file is 357 KB, 112 KB gzipped. Run Command carries about 48 KB in this repository's helper
+   and the instance role has no S3 access, so pasting is the way that needs no change. Pasting was
+   not tried.
+5. `sudo deploy/carrier/scripts/build-mock-data.sh --replace --extra-usage=/tmp/demo_new_days_1_4_mock.csv`,
+   restart the mock, `reset-pointer.sh 90`, `status.sh` (see above), then
+   `rm /tmp/demo.b64 /tmp/demo_new_days_1_4_mock.csv`.
+6. Without merging: push the branch, then on the server
+   `sudo git -C /opt/simguard-carrier fetch origin feat/delete-sim` and
+   `sudo git -C /opt/simguard-carrier checkout FETCH_HEAD -- deploy/carrier/scripts/build-mock-data.sh deploy/carrier/scripts/append-usage.py`.
+   The next deploy from `main` replaces them again (it checks `main` out with `--force`), so do
+   steps 3 to 5 in the same sitting.
+
 ### Release time and SimGuard's schedule
 
 Checked against `CarrierFeedWorker`, `CarrierFeedSync` and `ScoringScheduler`:
