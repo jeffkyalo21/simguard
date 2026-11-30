@@ -216,6 +216,406 @@ On the carrier server (Session Manager), then in SimGuard as a SecurityOfficer:
 5. Outage: stop the mock ([carrier-server.md](carrier-server.md#stopping-it-for-an-outage-demo)); Sync now shows the failure; start it again; Sync now recovers.
 6. After the demo, only to replay the same days: `sudo deploy/carrier/scripts/reset-pointer.sh` (SimGuard keeps the imported days; re-imported rows are upserted, never doubled).
 
+### Demo days
+
+Four extra days after the demo data (2025-04-01 to 2025-04-04) for the 700 SIMs
+the carrier serves. Ten SIMs misuse (3 sharing, 3 reselling, 2 ghost, 2 inactive
+billing), so their alerts show in the demo: seven from day 1 and three from day 2.
+Days 1 to 3 go in by CSV import, day 4 comes through the feed. The alert rule
+needs 3 flagged or escalated days out of the last 5, so the seven alert after the
+import and the three, which are bad on days 2, 3 and 4 only, get their alert when
+day 4 is synced. Those three have no flagged or escalated day in the last two
+history days nor on day 1.
+
+From `ml-service/` (the output folder is git-ignored). The ten SIMs, their types
+and start days are pinned in `scripts/demo_days_pins/`, so the sets are the same
+on every run:
+
+```powershell
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2026 --misuse-from scripts/demo_days_pins/rehearsal-2026.csv --out ../deploy/data-pack-demo-days/rehearsal-2026
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2027 --misuse-from scripts/demo_days_pins/defense-2027.csv --out ../deploy/data-pack-demo-days/defense-2027
+```
+
+| File | Use |
+| ---- | --- |
+| `demo_new_days_1_3.csv` | days 1 to 3, Imports, type usage |
+| `demo_new_days_1_4_mock.csv` | all four days, appended to the mock's `usage.csv` |
+| `demo_misuse_sims.csv` | the ten SIMs (ICCID, carrier, tier), their misuse type and start day |
+
+Seed 2026 is the rehearsal set and seed 2027 the defense set. Both use the same
+dates, so load only one set into a database; the other stays unloaded. With
+`MOCK_DATE_SHIFT_DAYS` other than 0, pass the same number as `--shift-days`
+(the CSV gets the served dates, the mock file keeps the data dates). The
+history in SimGuard has to carry the same shift, which it does when it was
+imported from the shifted feed (it then ends on 2025-03-31 plus the shift).
+Then the new days are scored like unshifted ones; see "With a date shift" below.
+
+**With a date shift (84 days on the carrier server).** The server serves the last data
+day 2025-03-31 as 2025-06-23, SimGuard holds usage up to 2025-06-23 and the feed's next
+request is 2025-06-24. Rebuild both sets with the same pins and seeds and `--shift-days 84`
+(a multiple of 7, equal to `MOCK_DATE_SHIFT_DAYS`), from `ml-service/`:
+
+```powershell
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2026 --misuse-from scripts/demo_days_pins/rehearsal-2026.csv --shift-days 84 --out ../deploy/data-pack-demo-days/rehearsal-2026
+venv/Scripts/python scripts/make_demo_days.py --days 4 --seed 2027 --misuse-from scripts/demo_days_pins/defense-2027.csv --shift-days 84 --out ../deploy/data-pack-demo-days/defense-2027
+```
+
+The CSV (`demo_new_days_1_3.csv`) then has 2025-06-24 to 2025-06-26, and the mock serves day 4
+as 2025-06-27, with no gap after 2025-06-23. `demo_new_days_1_4_mock.csv` keeps the data dates
+(2025-04-01 to 2025-04-04) and does not change with the shift. All `detected_on` dates below
+move by the same 84 days (2025-04-01 is 2025-06-24, 2025-04-04 is 2025-06-27).
+
+Does scoring depend on the date? Only on the order and the gaps of the days, not on the
+calendar date. The features use row windows (past 7 and 14 rows, a 14 row slope; no weekday or
+month feature in `feature_engineering.py` or `risk_scoring.py`), and the backend scores a SIM-day
+only when the SIM has 15 consecutive usage days ending on it. So the history must be shifted as
+a whole (it is: it ends on 2025-06-23). New days on a shifted calendar over unshifted history leave
+a gap, and that is what stops scoring.
+
+Checked on a throwaway database (Postgres 16 container, API, ML service on the Postgres reader,
+mock with `MOCK_DATE_SHIFT_DAYS=84`) with the 700 SIM history imported with every date moved by
+84 days (90 days, 2025-03-26 to 2025-06-23; scoring starts on the 15th day, 2025-04-09): 53200
+scores and 107 alerts, the same as unshifted. All 56000 scores equal the offline unshifted scores of
+the same data (largest difference 0.00005, no bucket differs), and the chosen SIMs have the same
+bands as `evaluation.json`:
+
+| Set | CSV days 1 to 3 (2025-06-24 to 06-26) | Sync, day 4 (2025-06-27) |
+| --- | --- | --- |
+| rehearsal 2026 | 8 new alerts, ids 108 to 115: the seven day-1 SIMs (25, 39, 126, 136, 137, 142, 300) and normal SIM 492, `detected_on` 2025-06-24 | 3 new alerts: id 116 SIM 180, id 117 SIM 481, id 118 SIM 20, `detected_on` 2025-06-27 |
+| defense 2027 | 8 new alerts, ids 108 to 115: the seven day-1 SIMs and normal SIM 166; `detected_on` 2025-06-24 (SIMs 76, 132, 282), 2025-06-25 (5, 547), 2025-06-26 (48, 166, 386) | 3 new alerts: id 116 SIM 380, id 117 SIM 409, id 118 SIM 521, `detected_on` 2025-06-27 |
+
+History alert ids 1 to 107 stayed, only `last_detected_on` moved (12 then 13 of them for the
+defense set, 11 then 14 for rehearsal). The day-4 ids follow the order in which the three carrier
+syncs were scored, so the order of ids 116 to 118 can differ between runs.
+
+**Load them into the mock.** On the carrier server, then restart the mock (it
+reads the files at start; the pointer file is kept):
+
+```bash
+sudo deploy/carrier/scripts/build-mock-data.sh --replace --extra-usage=/path/demo_new_days_1_4_mock.csv
+```
+
+The script refuses the file unless it has the header of `usage.csv`, only known
+ICCIDs, no repeated (ICCID, date), a row for every SIM on every day, and dates
+that follow the last day with no gap. The new days are days 91 to 94.
+
+**Hold the pointer before the demo.** The nightly release walks into the new
+days one per night, and SimGuard's own sync (01:30 Nairobi) would pull any
+released day it has not got, so days 1 to 3 would arrive from the feed before the
+CSV. Keep the new days hidden until the CSV is imported:
+
+1. Switch the nightly release off. In `/srv/carrier/mock.env` set
+   `MOCK_SCHEDULER_ENABLED=false` (the file is root only; never print it):
+
+   ```bash
+   grep -q '^MOCK_SCHEDULER_ENABLED=' /srv/carrier/mock.env \
+     && sudo sed -i 's/^MOCK_SCHEDULER_ENABLED=.*/MOCK_SCHEDULER_ENABLED=false/' /srv/carrier/mock.env \
+     || echo 'MOCK_SCHEDULER_ENABLED=false' | sudo tee -a /srv/carrier/mock.env >/dev/null
+   sudo docker compose -p simguard-carrier -f /opt/simguard-carrier/deploy/carrier/docker-compose.yml up -d --force-recreate mock
+   sudo /opt/simguard-carrier/deploy/carrier/scripts/status.sh   # "schedulerEnabled": false, "nextReleaseAt": null
+   ```
+
+   A disabled scheduler also skips the catch-up release at start. Caddy is not
+   touched; the pointer file and the data are kept.
+2. After loading the days (below), hold the pointer at day 90, the old end of the
+   data (2025-03-31, served as 2025-06-23 with shift 84):
+   `sudo deploy/carrier/scripts/reset-pointer.sh 90`. Day 93 also works, but then
+   days 1 to 3 are visible to a sync before the CSV is in; use it only when
+   SimGuard's feed is off or no 01:30 sync can happen before the import.
+3. After the CSV import, show day 4: `sudo deploy/carrier/scripts/reset-pointer.sh 94`
+   (with the pointer held at 93, `release-next-day.sh` does the same).
+
+**Demo order.**
+
+1. Imports: preview, then commit `demo_new_days_1_3.csv` as usage. Scoring starts by
+   itself and the alerts of the seven SIMs that misuse from day 1 appear within minutes.
+2. Tier recommendations, Run now (see "Tier recommendations in the demo" below). Optional.
+3. `sudo deploy/carrier/scripts/reset-pointer.sh 94` (or `release-next-day.sh` from 93) releases day 94.
+4. Settings, Carriers, Usage feed, Sync now, for each carrier.
+
+Expected at step 4: days 1 to 3 are read again and counted `unchanged` (nothing
+inserted or updated), day 4 is `inserted`, the scoring run covers 2025-06-27
+only and three new alerts appear, the SIMs that start on day 2 (`detected_on`
+2025-06-27). The alerts from the import keep their ids; only their
+`last_detected_on` moves to 2025-06-27. The sync resumes after the carrier's last
+synced date, so a cursor far behind re-reads older days too (31 days per run at
+most).
+
+**Tier recommendations in the demo.** Checked on a throwaway database with the defense set (history
+shifted by 84, then CSV days 1 to 3), calling the real run (`POST /api/tier-recommendations/run`) and the ML
+`/v1/recommend-tier` for the ten SIMs. Nothing was run on the live system, and the run after day 4 (the
+feed) was not tried.
+
+Before the demo: the Tier recommendations page (or `GET /api/tier-recommendations/status`) must show no last
+run, or a next allowed date that is today or past. A run refuses to start (409) for 90 days after the last
+run that did not fail, and the date counts from the server's clock, not the data dates. Do not run it on
+history only in the live demo: that run leaves an open recommendation for almost every SIM, a run skips SIMs
+that have one (132 of 700 were evaluated in the test), and it blocks the next run. A lone run is removed by
+hand, `delete from tier_recommendation_runs where id = <id>;` (its recommendations go with it; undo an
+applied tier by hand), because Option 2 above stops when it finds no CSV import.
+
+Run it after step 1, once the scoring of the CSV has finished: about 30 seconds for 700 SIMs on the test
+machine. It uses billing cycle 5 (2025-05-31 to 2025-06-29), which holds the history end and all four demo
+days. On the test data, after the CSV: 700 SIMs evaluated, 565 recommendations (564 downgrades, 1 upgrade);
+on history only: 568 (566 and 2). The ten SIMs, by their number in `demo_misuse_sims.csv` (the SIM ids in
+the database differ). Forecast is the model's total for the cycle, in GB. A tier covers the forecast when
+its bundle does: support 20 GB, professional 40, manager 60, field 100; the recommended tier is the
+cheapest that covers it.
+
+| SIM | Misuse | Tier | History only | After CSV days 1 to 3 | Why |
+| --- | --- | --- | --- | --- | --- |
+| 5 | sharing | support | no change, 4.7 GB | no change, 5.3 GB | already the cheapest tier |
+| 48 | ghost | professional | downgrade to support, 5.3 | downgrade to support, 5.5 | forecast 5.5 GB fits 20 GB |
+| 76 | inactive billing | field | downgrade to manager, 41.4 | downgrade to manager, 41.3 | 41.3 GB is over 40, fits 60 |
+| 132 | reselling | professional | no change, 21.7 | no change, 20.3 | 20.3 GB is over 20, needs 40 |
+| 282 | ghost | support | no change, 7.4 | no change, 7.0 | already the cheapest tier |
+| 380 | inactive billing | support | no change, 5.9 | no change, 6.5 | already the cheapest tier |
+| 386 | sharing | manager | downgrade to support, 16.0 | downgrade to support, 17.3 | 17.3 GB fits 20 GB |
+| 409 | sharing | field | downgrade to professional, 29.8 | downgrade to professional, 30.5 | 30.5 GB fits 40 GB |
+| 521 | reselling | manager | downgrade to support, 14.4 | downgrade to support, 15.1 | 15.1 GB fits 20 GB |
+| 547 | reselling | manager | downgrade to support, 9.6 | downgrade to support, 9.7 | 9.7 GB fits 20 GB |
+
+Six downgrades and four no change, with the same answer before and after the CSV for every one; no upgrade
+and no insufficient history (every SIM has a full cycle of usage). The misuse does not move the forecast:
+it is 1 to 3 days in a 30 day cycle, and from 2025-06-24 the run uses the day 25 checkpoint, which fits
+days 0 to 24 of the cycle, so only demo day 1 (2025-06-24) enters it (from the code comment, not checked
+after day 4). The forecasts move by 1.4 GB at most.
+
+No SIM is "held because of an active misuse flag": that result does not exist. Neither the backend run nor
+the ML service reads alerts. The kinds are upgrade, downgrade, no change and insufficient history; the last
+two create nothing. So a SIM with an open alert still gets a recommendation: after day 3, SIMs 48, 76,
+386 and 547 have an open downgrade next to their open alert. If the demo needs a held SIM, that is a new
+rule, not a setting.
+
+**What `detected_on` shows.** It is the day the alert rule first held, not the
+first bad day. The rule needs at least 3 of the last 5 scored days flagged or
+escalated, today included, and one of them flagged. Escalated normal days count,
+so a SIM with two escalated days just before 2025-04-01 and a flagged day 1
+already satisfies it on 2025-04-01. In the rehearsal set that is the case for all
+seven SIMs that start on day 1 (and for one normal SIM), so the alerts of the
+import show 2025-04-01 and those of the sync show 2025-04-04. Nothing in the
+feed or the import changes this date later.
+
+Checked on a throwaway database with the rehearsal set, the API, the ML service
+(Postgres reader) and the mock (Safaricom, Airtel, Telkom), after importing the
+700 SIM history (107 alerts): the import of days 1 to 3 inserted 2100 rows and
+scored 2025-04-01 to 2025-04-03 (8 alerts created: the seven SIMs and one normal
+SIM, alert ids 108 to 115, 39 updated). After releasing day 94 the sync (start
+date 2025-04-01) gave `inserted` 234, 233, 233, `unchanged` 702, 699, 699,
+`updated` 0; the two scoring runs it queued scored 2025-04-04 only, created 3
+alerts (ids 116 to 118, `detected_on` 2025-04-04) and updated 14, ids 1 to 115
+unchanged. The defense set was not loaded anywhere. Not run on the carrier
+server.
+
+**Reset after a demo run (back to history only).** After days 1 to 4 are in (CSV, then feed), SimGuard
+can go back to "data up to 2025-06-23" to run the demo again. Nothing here was run on the live
+system. Both options were run on a throwaway database; the backup and restore used the same
+`pg_dump -Fc` and `pg_restore --no-owner --clean --if-exists --exit-on-error` commands as
+`backup.sh` and `restore.sh`, but through plain Postgres, not through those scripts or the live
+compose stack.
+
+Which is safer. Option 1 (backup, restore) is safer for getting exactly the old state: it needs no
+knowledge of which tables the demo touches, and `test-restore.sh` can prove the dump restores before the
+demo. Its costs: it overwrites everything done in SimGuard since the dump (sign-ins, audit rows, any
+other edit), the app is down while it runs, and if `pg_restore` stops half way the database is left
+half rebuilt and you restore again. Option 2 (delete the rows) keeps everything else and is one
+transaction (an error changes nothing), but it is only as complete as its list of tables and it rebuilds
+`last_detected_on` by rule, so use it when Option 1 is not possible. Take a backup before either one.
+
+Option 1, backup before, restore after (SimGuard server, from `/opt/simguard/deploy`; with several
+organisations set `SIMGUARD_ORG=<slug>` first):
+
+```bash
+# Before the demo, while SimGuard is history only
+scripts/backup.sh                               # prints "Backup written: <db>_<stamp>.dump"
+scripts/test-restore.sh                         # proves the newest dump restores (throwaway db, dropped after)
+source scripts/lib.sh
+# a copy the daily rotation (newest 7 of <db>_*.dump) cannot delete:
+dc exec -T postgres cp /backups/<that dump> /backups/history_only_2025-06-23.dump
+
+# After the demo run: stop the app, restore over the live database, start it again
+dc stop backend frontend ml
+scripts/restore.sh history_only_2025-06-23.dump "$DB_NAME" --replace
+dc up -d                                        # also re-applies the ML role grants (dbgrants)
+```
+
+The dump holds the accounts and the carrier feed settings, so both come back as they were (including
+the feed's last synced date). It does not hold the Data Protection keys (volume `dpkeys`), which stay.
+The ML role's grants after a restore (`dbgrants` on `up`) were not run.
+
+Option 2, delete only what the demo added (same place; the app stopped so no sync or scoring runs):
+
+```bash
+cd /opt/simguard/deploy && source scripts/lib.sh
+scripts/backup.sh
+dc stop backend frontend ml
+cat > /tmp/reset-history-only.sql <<'SQL'
+\set ON_ERROR_STOP on
+select min(started_at) as demo_start from import_runs where file_name = 'demo_new_days_1_3.csv' \gset
+\if :{?demo_start}
+\else
+  \echo 'No import of demo_new_days_1_3.csv found: nothing to reset.'
+  \quit
+\endif
+-- tier recommendation runs from the demo on: the CSV import time, or -v tier_since=2026-11-30T09:00:00Z
+-- to also remove a run made earlier (for example one on history only, before the CSV)
+\if :{?tier_since}
+select :'tier_since'::timestamptz as tier_start \gset
+\else
+select :'demo_start'::timestamptz as tier_start \gset
+\endif
+begin;
+-- 1. alerts opened by the demo
+delete from alerts where detected_on > '2025-06-23';
+-- 1b. tier recommendations: a tier applied since then goes back (the recommendation holds the old
+--     tier), older recommendations applied or dismissed since then are open again, and the runs
+--     since then are deleted (their recommendations go with them). No foreign key points at these.
+update sims s set tier = r.current_tier
+from (select distinct on (sim_id) sim_id, current_tier from tier_recommendations
+      where status = 'applied' and applied_at >= :'tier_start' order by sim_id, id) r
+where s.id = r.sim_id and s.tier <> r.current_tier;
+update tier_recommendations set status = 'open', applied_at = null, applied_by_user_id = null,
+       dismissed_at = null, dismissed_by_user_id = null
+where status in ('applied', 'dismissed') and created_at < :'tier_start'
+  and coalesce(applied_at, dismissed_at) >= :'tier_start';
+delete from tier_recommendation_runs where started_at >= :'tier_start';
+-- 2. older alerts the demo kept alive: last_detected_on back to the last day up to 2025-06-23 on which
+--    the alert rule held (3 of the last 5 scored days not clear, one flag, the day itself not clear).
+--    Needs risk_scores up to 2025-06-23, so it runs before step 3.
+update alerts a set last_detected_on = r.d
+from (
+  select sim_id, max(date) as d from (
+    select sim_id, date, bucket,
+           count(*) filter (where bucket <> 'clear') over w as nc,
+           count(*) filter (where bucket = 'flag') over w as fl
+    from risk_scores where date <= '2025-06-23'
+    window w as (partition by sim_id order by date rows between 4 preceding and current row)
+  ) x
+  where bucket <> 'clear' and nc >= 3 and fl >= 1
+  group by sim_id
+) r
+where a.sim_id = r.sim_id and a.detected_on <= '2025-06-23' and a.last_detected_on > '2025-06-23';
+-- 3. scores, then usage, after 2025-06-23
+delete from risk_scores where date > '2025-06-23';
+delete from daily_usage where date > '2025-06-23';
+-- 4. the runs the demo made, and the feed's last synced date
+delete from scoring_runs where requested_at >= :'demo_start';
+delete from import_runs where started_at >= :'demo_start';
+update carriers set last_sync_date = '2025-06-23' where last_sync_date > '2025-06-23';
+-- 4b. next ids start again where the history ends, so a replay shows the same alert ids
+select setval(pg_get_serial_sequence('alerts', 'id'), (select max(id) from alerts));
+select setval(pg_get_serial_sequence('scoring_runs', 'id'), (select max(id) from scoring_runs));
+select setval(pg_get_serial_sequence('import_runs', 'id'), (select max(id) from import_runs));
+-- 5. all five counts must be 0 and newest_usage 2025-06-23, then commit
+select (select count(*) from daily_usage where date > '2025-06-23') as usage_after,
+       (select count(*) from risk_scores where date > '2025-06-23') as scores_after,
+       (select count(*) from alerts where detected_on > '2025-06-23' or last_detected_on > '2025-06-23') as alerts_after,
+       (select count(*) from carriers where last_sync_date > '2025-06-23') as carriers_after,
+       (select count(*) from tier_recommendation_runs where started_at >= :'tier_start') as tier_runs_after,
+       (select max(date) from daily_usage) as newest_usage;
+commit;
+SQL
+psql_owner -d "$DB_NAME" < /tmp/reset-history-only.sql
+rm /tmp/reset-history-only.sql
+dc start backend frontend ml
+```
+
+Order and why: alerts first (nothing points at them), the `last_detected_on` repair before the
+scores are deleted (it reads them), then scores and usage, then the runs, then the feed cursor. No
+foreign key points at these tables. `audit_logs` and `auth_events` are not deleted (they record what
+happened), so their counts stay higher than before the demo. The run rows are found by the upload of
+`demo_new_days_1_3.csv`; keep that file name.
+
+Tier recommendations are part of the reset. A tier run stores a run and one open recommendation per
+SIM, and Apply changes `sims.tier`. Step 1b puts back the tier of every SIM whose recommendation was
+applied since the CSV import, opens again any older recommendation applied or dismissed since then, and
+deletes the runs started since then (their recommendations go with them). The cut is the time of the CSV
+import. A run made before the import (for example one on history only, to compare) is older and stays; to
+remove it too, add `-v tier_since=<UTC time before that run>` to the `psql_owner` command, for example
+`psql_owner -d "$DB_NAME" -v tier_since=2026-11-30T09:00:00Z < /tmp/reset-history-only.sql`. A tier
+changed by hand (`PATCH /api/sims/{id}/tier`) is not put back. Option 1 puts everything back as it was in
+the dump, tier tables and `sims.tier` included.
+
+`nextAllowedRunDate` (`GET /api/tier-recommendations/status`) is the start of the last run that did not
+fail plus the interval (90 days or more), on the server's own clock, not the data dates. After Option 2 it
+is empty when no earlier run is left, so Run now works again. If an older run is left (before the cut) it
+stays at that run's start plus 90 days and Run now answers 409 until that run is removed with
+`tier_since`. After Option 1 it is whatever the dump held: empty if no run existed when the backup was
+taken. The `?force=true` shortcut works in Development only, so before a demo check that the status shows
+no next date, or a past one.
+
+Checked on the throwaway database after a defense run and again after a rehearsal run: the md5 of
+every alert, risk score and usage row, and the row count of every data table, equal the history-only
+state, and the replay gave the same alert ids 108 to 118. Only the audit and sign-in tables and the feed
+settings and keys the test itself had added differed. Restoring the dump taken before the demo gave
+the same counts and md5 values (one extra sign-in row, made between the counts and the dump).
+
+Tier tables, checked on another throwaway database (defense set, history shifted by 84). Option 2 with the
+default cut, after a run on history only, the CSV, a second run, and one recommendation applied from each
+run plus one dismissed: the second run and its recommendation are gone, the two applied SIMs have their
+old tier again, the older recommendations applied and dismissed are open again, the history run stays,
+and `nextAllowedRunDate` stays 2027-02-28 (that run's start, 2026-11-30 on the test clock, plus 90 days)
+with Run now answering 409. With `tier_since` before that run: no runs, no recommendations,
+`nextAllowedRunDate` empty. After a clean run and one applied recommendation, the default cut leaves 0
+runs, 0 recommendations, the tier back and `nextAllowedRunDate` empty. Option 1, restoring a dump taken
+at history only after the CSV, a run and an apply: 0 runs, 0 recommendations, tier back, date empty. The
+test scripts, not `restore.sh`, did the restore.
+
+**Carrier mock reset and switching sets.** Back to the held state after a run:
+`sudo deploy/carrier/scripts/reset-pointer.sh 90` (or `93`, see above). To go from the rehearsal set
+to the defense set (or back), rebuild the mock data from the other set's file and restart the mock
+(the pointer file is kept), then reset the pointer and reset SimGuard as above; the CSV to import is the
+other set's `demo_new_days_1_3.csv`:
+
+```bash
+cd /opt/simguard-carrier
+sudo deploy/carrier/scripts/build-mock-data.sh --replace --extra-usage=/tmp/demo_new_days_1_4_mock.csv
+sudo docker compose -p simguard-carrier -f deploy/carrier/docker-compose.yml restart mock
+sudo deploy/carrier/scripts/reset-pointer.sh 90
+sudo deploy/carrier/scripts/status.sh      # dateShiftDays 84, schedulerEnabled false, releasedThroughDate 2025-06-23
+```
+
+`--replace` rebuilds `usage.csv` from the history, so the old set is gone. The two sets use the same
+dates: load one at a time, and keep the defense set out of any database until the defense.
+
+**Get the demo days onto the carrier server** (needed for `build-mock-data.sh --extra-usage`):
+
+- From the repository: `deploy/carrier/scripts/build-mock-data.sh` (the `--extra-usage` option) and
+  `deploy/carrier/scripts/append-usage.py` (new), both from commit `e6ff202`. Nothing else on the
+  server changes (`prepare-data.py` and `lib.sh` are as on main).
+- Not in the repository: the data file (`deploy/data-pack-demo-days/` is git-ignored).
+- The deploy workflow only builds `main` (`git fetch origin main`, and the job runs on `main` only), so
+  commits on a feature branch reach the server by merging to `main`, or by hand (last step below).
+  `feat/delete-sim` is `main` plus six demo commits (compared with the local `origin/main`; run
+  `git fetch` first), so a merge brings nothing else. A merge also triggers `deploy-simguard`, because
+  `backend/` (a test file) and `ml-service/` (the demo script) change: it waits for approval in the
+  `production` environment, and the code that runs does not change.
+
+Cleanest way:
+
+1. Push the branch, open a pull request to `main`, check that it lists only the demo files (seven),
+   and merge it.
+2. In Actions, approve or reject the `deploy-simguard` run (no functional change) and watch
+   `deploy-carrier` go green. On the server: `git -C /opt/simguard-carrier log -1 --oneline` and
+   `grep -c extra-usage /opt/simguard-carrier/deploy/carrier/scripts/build-mock-data.sh` (not 0).
+3. Switch the nightly release off (see "Hold the pointer").
+4. Put the data file on the server through Session Manager. On the laptop, in Git Bash:
+   `gzip -9c deploy/data-pack-demo-days/rehearsal-2026/demo_new_days_1_4_mock.csv | base64 -w0 | split -b 30000 -d - part_`
+   and `sha256sum` of the CSV. On the server, for each part in order:
+   `cat >> /tmp/demo.b64 <<'EOF'`, paste the part, `EOF`. Then
+   `base64 -d /tmp/demo.b64 | gunzip > /tmp/demo_new_days_1_4_mock.csv` and compare its `sha256sum`.
+   The file is 357 KB, 112 KB gzipped. Run Command carries about 48 KB in this repository's helper
+   and the instance role has no S3 access, so pasting is the way that needs no change. Pasting was
+   not tried.
+5. `sudo deploy/carrier/scripts/build-mock-data.sh --replace --extra-usage=/tmp/demo_new_days_1_4_mock.csv`,
+   restart the mock, `reset-pointer.sh 90`, `status.sh` (see above), then
+   `rm /tmp/demo.b64 /tmp/demo_new_days_1_4_mock.csv`.
+6. Without merging: push the branch, then on the server
+   `sudo git -C /opt/simguard-carrier fetch origin feat/delete-sim` and
+   `sudo git -C /opt/simguard-carrier checkout FETCH_HEAD -- deploy/carrier/scripts/build-mock-data.sh deploy/carrier/scripts/append-usage.py`.
+   The next deploy from `main` replaces them again (it checks `main` out with `--force`), so do
+   steps 3 to 5 in the same sitting.
+
 ### Release time and SimGuard's schedule
 
 Checked against `CarrierFeedWorker`, `CarrierFeedSync` and `ScoringScheduler`:
